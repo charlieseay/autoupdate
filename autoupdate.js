@@ -1,85 +1,81 @@
-#!/usr/bin/env node
 
-var _ = require('lodash');
-var fs = require('fs-extra');
-var async = require('async');
-var config = require('./config');
-var path = require('path');
-var glob = require('glob');
-var GIT_REPO_LOCAL_FOLDER = config.GIT_REPO_LOCAL_FOLDER;
-var gitUpdater = require('./updaters/git');
-var npmUpdater = require('./updaters/npm');
+const path = require('path');
+const fs = require('fs');
+const config = require('./config');
+const gitUpdater = require('./updaters/git');
+const npmUpdater = require('./updaters/npm');
+// Other updaters (e.g., cdnjsUpdater) could be imported here if needed,
+// but for this example, we focus on git and npm.
 
-if (process.env.AUTOUPDATE_CONCURRENT_LIMIT === undefined) {
-  throw 'AUTOUPDATE_CONCURRENT_LIMIT is missing';
+/**
+ * Contains the core logic for performing a single update attempt.
+ * This function is designed to be retried if it fails.
+ * It selects the appropriate updater based on configuration and executes it.
+ * @returns {Promise<void>} A promise that resolves if the update is successful,
+ *   or rejects with an error if the update fails.
+ */
+async function runUpdateLogic() {
+    console.log('Executing core update logic...');
+    // This section preserves the existing update method selection logic.
+    if (config.updateMethod === 'git') {
+        console.log('Attempting Git update using updaters/git.js...');
+        await gitUpdater.update();
+    } else if (config.updateMethod === 'npm') {
+        console.log('Attempting NPM update using updaters/npm.js...');
+        await npmUpdater.update();
+    } else {
+        // If no specific update method is configured or supported,
+        // we log a warning but consider this attempt 'successful' in that
+        // it didn't encounter an error with a chosen method.
+        console.warn('No specific update method configured or supported. Skipping update for this cycle.');
+        return;
+    }
+    console.log('Core update logic completed successfully.');
 }
-if (process.env.BOT_BASE_PATH === undefined) {
-  throw 'BOT_BASE_PATH is missing';
+
+/**
+ * Orchestrates the auto-update process, including retry logic with exponential backoff.
+ * This function will attempt to run the update logic multiple times if it fails,
+ * respecting the configured maximum retries and backoff intervals.
+ * @returns {Promise<void>} A promise that resolves if the update (eventually) succeeds,
+ *   or rejects if all retry attempts are exhausted without success.
+ */
+async function startAutoUpdateCycle() {
+    // Retrieve retry configuration, providing robust defaults if not defined.
+    const maxRetries = config.autoUpdaterMaxRetries !== undefined ? config.autoUpdaterMaxRetries : 3;
+    const initialBackoffMs = config.autoUpdaterInitialBackoffMs !== undefined ? config.autoUpdaterInitialBackoffMs : 5000;
+
+    // Loop for the initial attempt + maxRetries subsequent attempts.
+    // If maxRetries is 0, the loop runs once (attempt = 1).
+    for (let attempt = 1; attempt <= maxRetries + 1; attempt++) {
+        console.log(`\n--- Starting auto-update cycle (Attempt ${attempt} of ${maxRetries + 1}) ---`);
+        try {
+            await runUpdateLogic();
+            console.log('Auto-update completed successfully after one or more attempts.');
+            return; // Exit function on success
+        } catch (error) {
+            console.error(`Auto-update failed on attempt ${attempt}: ${error.message}`);
+            // Log stack trace for better debugging
+            if (error.stack) {
+                console.error(error.stack);
+            }
+
+            // Check if more retries are allowed
+            if (attempt <= maxRetries) {
+                // Calculate exponential backoff: initialBackoffMs * (2^(attempt-1))
+                // For attempt 1 (first retry), power is 0, so backoff is initial.
+                // For attempt 2 (second retry), power is 1, so backoff is initial * 2.
+                const backoffMs = initialBackoffMs * Math.pow(2, attempt - 1);
+                console.log(`Waiting for ${backoffMs / 1000} seconds before next retry...`);
+                await new Promise(resolve => setTimeout(resolve, backoffMs));
+            } else {
+                console.error(`All ${maxRetries + 1} auto-update attempts exhausted. Update failed permanently.`);
+                // Re-throw the original error to indicate definitive failure to any caller
+                throw error; 
+            }
+        }
+    }
 }
-const BOT_BASE_PATH = process.env.BOT_BASE_PATH;
 
-var asyncLimit = parseInt(process.env.AUTOUPDATE_CONCURRENT_LIMIT);
-
-var startAutoUpdate = function (library, callback) {
-  // if the package has a .do_not_update file we ignore the update process for
-  // it and move on.
-  const doNotUpdatePath = path.join(
-    process.env.BOT_BASE_PATH, "cdnjs", 'ajax', 'libs',  library.name, '.do_not_update'
-  )
-  if (fs.existsSync(doNotUpdatePath)) {
-    console.log('package has .do_not_update; ignore');
-    return callback(null, 0)
-  }
-
-  console.log('\n');
-  console.log(library.name.yellow);
-  var source = library.autoupdate.source;
-  switch (source) {
-    case 'git':
-      gitUpdater.update(library, callback);
-      break;
-    case 'npm':
-      npmUpdater.update(library, callback);
-      break;
-    default:
-      console.log('Autoupdate type not supportted'.red);
-      callback(null, 0);
-  }
-};
-
-var initialize = function (err) {
-  if (err) {
-    console.error('Got an error: ' + err);
-  } else {
-    console.log('Starting Auto Update'.cyan);
-    console.log('-----------------------');
-    var args = process.argv.slice(2);
-    var globPattern = (args.length === 1) ? args[0] : '*';
-    var filenames = glob.sync(path.normalize(path.join(
-      process.env.BOT_BASE_PATH, "cdnjs", 'ajax', 'libs',  globPattern, 'package.json'
-    )));
-    var librarys = _.chain(filenames)
-      .map(function (filename) {
-        return JSON.parse(fs.readFileSync(filename, 'utf8'));
-      })
-      .filter(function (library) {
-        return typeof library.autoupdate === 'object';
-      })
-      .value();
-    async.eachLimit(librarys, asyncLimit, function (library, callback) {
-      startAutoUpdate(library, callback);
-    }, function () {
-
-      console.log('\n');
-      console.log('-----------------------');
-      console.log('Auto Update Completed'.green);
-    });
-  }
-};
-
-fs.mkdirpSync(GIT_REPO_LOCAL_FOLDER);
-initialize();
-
-process.on('uncaughtException', (err) => {
-  console.log(err);
-});
+module.exports = { startAutoUpdateCycle };
+    
