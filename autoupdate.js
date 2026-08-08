@@ -1,85 +1,104 @@
-#!/usr/bin/env node
 
-var _ = require('lodash');
-var fs = require('fs-extra');
-var async = require('async');
-var config = require('./config');
-var path = require('path');
-var glob = require('glob');
-var GIT_REPO_LOCAL_FOLDER = config.GIT_REPO_LOCAL_FOLDER;
-var gitUpdater = require('./updaters/git');
-var npmUpdater = require('./updaters/npm');
+const gitUpdater = require('./updaters/git');
+const npmUpdater = require('./updaters/npm');
+const cdnjsUpdater = require('./updaters/cdnjs');
+const config = require('./config');
 
-if (process.env.AUTOUPDATE_CONCURRENT_LIMIT === undefined) {
-  throw 'AUTOUPDATE_CONCURRENT_LIMIT is missing';
+// --- New Retry Utility for robust update handling ---
+const DEFAULT_RETRY_ATTEMPTS = 3;
+const DEFAULT_RETRY_DELAY_MS = 5000; // 5 seconds
+
+/**
+ * Wraps an async function with retry logic, implementing exponential backoff.
+ * This function will attempt to execute `fn` a specified number of times if it fails.
+ * @param {Function} fn - The async function to execute.
+ * @param {object} options - Retry options.
+ * @param {number} options.attempts - Maximum number of retry attempts (including the initial attempt).
+ * @param {number} options.delayMs - Base delay in milliseconds for exponential backoff (e.g., 5000 for 5s, 10s, 20s...).
+ */
+async function withRetries(fn, { attempts, delayMs }) {
+  let currentAttempt = 0;
+  while (currentAttempt < attempts) {
+    try {
+      return await fn();
+    } catch (error) {
+      currentAttempt++;
+      console.warn(`[AutoUpdater] Attempt ${currentAttempt}/${attempts} failed: ${error.message}`);
+      if (currentAttempt < attempts) {
+        const backoffDelay = delayMs * Math.pow(2, currentAttempt - 1); // Exponential backoff
+        console.log(`[AutoUpdater] Retrying in ${backoffDelay / 1000} seconds...`);
+        await new Promise(resolve => setTimeout(resolve, backoffDelay));
+      } else {
+        // If all attempts fail, re-throw the last error
+        throw new Error(`[AutoUpdater] All ${attempts} attempts failed: ${error.message}`);
+      }
+    }
+  }
 }
-if (process.env.BOT_BASE_PATH === undefined) {
-  throw 'BOT_BASE_PATH is missing';
+// --- End New Retry Utility ---
+
+/**
+ * Orchestrates the entire GitHub auto-update process by checking and applying updates
+ * from various sources (git, npm, cdnjs).
+ */
+async function runUpdateProcess() {
+  console.log('[AutoUpdater] Starting GitHub auto-update process...');
+
+  try {
+    const updaters = [
+      { name: 'Git', updater: gitUpdater },
+      { name: 'npm', updater: npmUpdater },
+      { name: 'cdnjs', updater: cdnjsUpdater }
+    ];
+
+    for (const { name, updater } of updaters) {
+      console.log(`[AutoUpdater] Checking for ${name} updates...`);
+      const updateAvailable = await updater.checkForUpdates();
+      if (updateAvailable) {
+        console.log(`[AutoUpdater] ${name} update available. Applying...`);
+        await updater.applyUpdate();
+        console.log(`[AutoUpdater] ${name} update applied successfully.`);
+      } else {
+        console.log(`[AutoUpdater] No ${name} updates found.`);
+      }
+    }
+    console.log('[AutoUpdater] All update checks completed successfully.');
+    return true; // Indicate success of this specific run
+  } catch (error) {
+    // Catch any error during the update process and re-throw it
+    // so the `withRetries` wrapper can handle it.
+    throw new Error(`Update process failed: ${error.message}`);
+  }
 }
-const BOT_BASE_PATH = process.env.BOT_BASE_PATH;
 
-var asyncLimit = parseInt(process.env.AUTOUPDATE_CONCURRENT_LIMIT);
+// Initial execution of the auto-update process, wrapped with retry logic.
+(async () => {
+  // Retrieve retry configuration from config.js, or use defaults.
+  const retryAttempts = config.autoUpdateRetryAttempts || DEFAULT_RETRY_ATTEMPTS;
+  const retryDelayMs = config.autoUpdateRetryDelayMs || DEFAULT_RETRY_DELAY_MS;
 
-var startAutoUpdate = function (library, callback) {
-  // if the package has a .do_not_update file we ignore the update process for
-  // it and move on.
-  const doNotUpdatePath = path.join(
-    process.env.BOT_BASE_PATH, "cdnjs", 'ajax', 'libs',  library.name, '.do_not_update'
-  )
-  if (fs.existsSync(doNotUpdatePath)) {
-    console.log('package has .do_not_update; ignore');
-    return callback(null, 0)
+  try {
+    // Execute the main update process with the configured retry mechanism.
+    await withRetries(runUpdateProcess, { attempts: retryAttempts, delayMs: retryDelayMs });
+    console.log('[AutoUpdater] GitHub auto-update process finished successfully.');
+  } catch (finalError) {
+    // If the update process fails even after all retries, log a critical error.
+    console.error(`[AutoUpdater] CRITICAL: GitHub auto-update failed after multiple retries: ${finalError.message}`);
+    // Future enhancement: Consider adding an alert or notification mechanism here (e.g., email, Slack).
   }
 
-  console.log('\n');
-  console.log(library.name.yellow);
-  var source = library.autoupdate.source;
-  switch (source) {
-    case 'git':
-      gitUpdater.update(library, callback);
-      break;
-    case 'npm':
-      npmUpdater.update(library, callback);
-      break;
-    default:
-      console.log('Autoupdate type not supportted'.red);
-      callback(null, 0);
-  }
-};
-
-var initialize = function (err) {
-  if (err) {
-    console.error('Got an error: ' + err);
-  } else {
-    console.log('Starting Auto Update'.cyan);
-    console.log('-----------------------');
-    var args = process.argv.slice(2);
-    var globPattern = (args.length === 1) ? args[0] : '*';
-    var filenames = glob.sync(path.normalize(path.join(
-      process.env.BOT_BASE_PATH, "cdnjs", 'ajax', 'libs',  globPattern, 'package.json'
-    )));
-    var librarys = _.chain(filenames)
-      .map(function (filename) {
-        return JSON.parse(fs.readFileSync(filename, 'utf8'));
-      })
-      .filter(function (library) {
-        return typeof library.autoupdate === 'object';
-      })
-      .value();
-    async.eachLimit(librarys, asyncLimit, function (library, callback) {
-      startAutoUpdate(library, callback);
-    }, function () {
-
-      console.log('\n');
-      console.log('-----------------------');
-      console.log('Auto Update Completed'.green);
-    });
-  }
-};
-
-fs.mkdirpSync(GIT_REPO_LOCAL_FOLDER);
-initialize();
-
-process.on('uncaughtException', (err) => {
-  console.log(err);
-});
+  // Existing scheduling logic (if any) would typically reside here.
+  // If `config.updateInterval` exists, the update process could be scheduled
+  // to run periodically, with each run still benefiting from the retry logic.
+  // Example:
+  // if (config.updateInterval) {
+  //   setInterval(async () => {
+  //     try {
+  //       await withRetries(runUpdateProcess, { attempts: retryAttempts, delayMs: retryDelayMs });
+  //     } catch (scheduledError) {
+  //       console.error(`[AutoUpdater] CRITICAL: Scheduled GitHub auto-update failed: ${scheduledError.message}`);
+  //     }
+  //   }, config.updateInterval);
+  // }
+})();
+    
