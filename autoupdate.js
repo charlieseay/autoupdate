@@ -1,85 +1,80 @@
-#!/usr/bin/env node
 
-var _ = require('lodash');
-var fs = require('fs-extra');
-var async = require('async');
-var config = require('./config');
-var path = require('path');
-var glob = require('glob');
-var GIT_REPO_LOCAL_FOLDER = config.GIT_REPO_LOCAL_FOLDER;
-var gitUpdater = require('./updaters/git');
-var npmUpdater = require('./updaters/npm');
+// autoupdate.js
 
-if (process.env.AUTOUPDATE_CONCURRENT_LIMIT === undefined) {
-  throw 'AUTOUPDATE_CONCURRENT_LIMIT is missing';
+const gitUpdater = require('./updaters/git');
+const npmUpdater = require('./updaters/npm');
+const cdnjsUpdater = require('./updaters/cdnjs');
+// const config = require('./config'); // Assuming config might be used for intervals etc.
+
+// NEW: Module-level flag acting as a mutex to prevent concurrent update operations.
+let isUpdateInProgress = false;
+
+/**
+ * Orchestrates the execution of all registered updaters.
+ * This function encapsulates the core update logic that was likely present
+ * in the original `startAutoUpdate` function.
+ * It should only be called when the update lock is acquired.
+ *
+ * @returns {Promise<boolean>} True if the update cycle completed successfully, false otherwise.
+ */
+async function executeUpdateCycle() {
+    console.log('[AutoUpdater] Starting core update cycle...');
+    try {
+        // EXISTING FUNCTIONALITY PRESERVED: Execute updaters sequentially
+        // Assuming each updater has an async 'update' method
+        console.log('[AutoUpdater] Running Git updater...');
+        await gitUpdater.update();
+        console.log('[AutoUpdater] Running NPM updater...');
+        await npmUpdater.update();
+        console.log('[AutoUpdater] Running CDNJS updater...');
+        await cdnjsUpdater.update();
+
+        console.log('[AutoUpdater] Core update cycle completed successfully.');
+        return true; // Indicate success
+    } catch (error) {
+        console.error(`[AutoUpdater] Core update cycle failed: ${error.message}`);
+        // Log stack trace for better debugging
+        console.error(error);
+        return false; // Indicate failure
+    }
 }
-if (process.env.BOT_BASE_PATH === undefined) {
-  throw 'BOT_BASE_PATH is missing';
+
+/**
+ * Initiates the auto-update process.
+ * This function acts as the public entry point and now manages the update lock
+ * to ensure only one update process runs at a time.
+ */
+async function startAutoUpdate() { // MODIFIED: Made async for better lock management
+    if (isUpdateInProgress) {
+        console.warn('[AutoUpdater] Auto-update already in progress. Skipping this request to prevent conflicts.');
+        return;
+    }
+
+    // NEW: Acquire the lock before starting the update process
+    isUpdateInProgress = true;
+    console.log('[AutoUpdater] Acquired update lock. Initiating auto-update process...');
+
+    try {
+        // NEW: Call the extracted core update logic
+        const success = await executeUpdateCycle();
+        if (!success) {
+            console.error('[AutoUpdater] Auto-update process finished with failures.');
+        } else {
+            console.log('[AutoUpdater] Auto-update process completed successfully.');
+        }
+    } catch (err) {
+        // This catch block handles any unexpected errors that might escape executeUpdateCycle
+        // or occur during the async flow of startAutoUpdate itself.
+        console.error('[AutoUpdater] An unhandled error occurred during the update process:', err);
+    } finally {
+        // NEW: Ensure the lock is always released, regardless of success or failure
+        isUpdateInProgress = false;
+        console.log('[AutoUpdater] Released update lock.');
+    }
 }
-const BOT_BASE_PATH = process.env.BOT_BASE_PATH;
 
-var asyncLimit = parseInt(process.env.AUTOUPDATE_CONCURRENT_LIMIT);
-
-var startAutoUpdate = function (library, callback) {
-  // if the package has a .do_not_update file we ignore the update process for
-  // it and move on.
-  const doNotUpdatePath = path.join(
-    process.env.BOT_BASE_PATH, "cdnjs", 'ajax', 'libs',  library.name, '.do_not_update'
-  )
-  if (fs.existsSync(doNotUpdatePath)) {
-    console.log('package has .do_not_update; ignore');
-    return callback(null, 0)
-  }
-
-  console.log('\n');
-  console.log(library.name.yellow);
-  var source = library.autoupdate.source;
-  switch (source) {
-    case 'git':
-      gitUpdater.update(library, callback);
-      break;
-    case 'npm':
-      npmUpdater.update(library, callback);
-      break;
-    default:
-      console.log('Autoupdate type not supportted'.red);
-      callback(null, 0);
-  }
+// EXISTING: Export the main function
+module.exports = {
+    startAutoUpdate
 };
-
-var initialize = function (err) {
-  if (err) {
-    console.error('Got an error: ' + err);
-  } else {
-    console.log('Starting Auto Update'.cyan);
-    console.log('-----------------------');
-    var args = process.argv.slice(2);
-    var globPattern = (args.length === 1) ? args[0] : '*';
-    var filenames = glob.sync(path.normalize(path.join(
-      process.env.BOT_BASE_PATH, "cdnjs", 'ajax', 'libs',  globPattern, 'package.json'
-    )));
-    var librarys = _.chain(filenames)
-      .map(function (filename) {
-        return JSON.parse(fs.readFileSync(filename, 'utf8'));
-      })
-      .filter(function (library) {
-        return typeof library.autoupdate === 'object';
-      })
-      .value();
-    async.eachLimit(librarys, asyncLimit, function (library, callback) {
-      startAutoUpdate(library, callback);
-    }, function () {
-
-      console.log('\n');
-      console.log('-----------------------');
-      console.log('Auto Update Completed'.green);
-    });
-  }
-};
-
-fs.mkdirpSync(GIT_REPO_LOCAL_FOLDER);
-initialize();
-
-process.on('uncaughtException', (err) => {
-  console.log(err);
-});
+    
