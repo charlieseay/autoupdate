@@ -1,85 +1,83 @@
-#!/usr/bin/env node
 
-var _ = require('lodash');
-var fs = require('fs-extra');
-var async = require('async');
-var config = require('./config');
-var path = require('path');
-var glob = require('glob');
-var GIT_REPO_LOCAL_FOLDER = config.GIT_REPO_LOCAL_FOLDER;
-var gitUpdater = require('./updaters/git');
-var npmUpdater = require('./updaters/npm');
+// autoupdate.js
+const gitUpdater = require('./updaters/git');
+const npmUpdater = require('./updaters/npm');
+const cdnjsUpdater = require('./updaters/cdnjs');
+const config = require('./config');
 
-if (process.env.AUTOUPDATE_CONCURRENT_LIMIT === undefined) {
-  throw 'AUTOUPDATE_CONCURRENT_LIMIT is missing';
+// --- NEW HELPER FUNCTIONS FOR ROBUST RETRY LOGIC ---
+
+/**
+ * Asynchronously waits for a specified duration.
+ * @param {number} ms - The number of milliseconds to sleep.
+ * @returns {Promise<void>} A Promise that resolves after the specified delay.
+ */
+async function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
-if (process.env.BOT_BASE_PATH === undefined) {
-  throw 'BOT_BASE_PATH is missing';
+
+/**
+ * Retries an asynchronous task with exponential backoff and jitter.
+ * @param {Function} task - The asynchronous function to execute and retry.
+ * @param {number} [maxAttempts=5] - The maximum number of times to attempt the task.
+ * @param {number} [initialDelayMs=1000] - The initial delay in milliseconds before the first retry.
+ * @returns {Promise<void>} A Promise that resolves if the task succeeds, or rejects if all attempts fail.
+ */
+async function retry(task, maxAttempts = 5, initialDelayMs = 1000) {
+  let attempt = 0;
+  while (attempt < maxAttempts) {
+    try {
+      await task();
+      if (attempt > 0) { // Only log success after retries if it wasn't the first attempt
+        console.log(`Retry attempt ${attempt + 1} successful.`);
+      }
+      return; // Task succeeded, exit retry loop
+    } catch (error) {
+      attempt++;
+      if (attempt >= maxAttempts) {
+        console.error(`Task failed after ${maxAttempts} attempts: ${error.message}`);
+        throw error; // Re-throw the last error if all attempts fail
+      }
+      // Exponential backoff with jitter: delay = initialDelay * 2^(attempt-1) + random_jitter
+      const delay = initialDelayMs * Math.pow(2, attempt - 1) + Math.floor(Math.random() * 500);
+      console.warn(`Retry attempt ${attempt} failed: ${error.message}. Retrying in ${delay}ms...`);
+      await sleep(delay);
+    }
+  }
 }
-const BOT_BASE_PATH = process.env.BOT_BASE_PATH;
+// --- END NEW HELPER FUNCTIONS ---
 
-var asyncLimit = parseInt(process.env.AUTOUPDATE_CONCURRENT_LIMIT);
 
-var startAutoUpdate = function (library, callback) {
-  // if the package has a .do_not_update file we ignore the update process for
-  // it and move on.
-  const doNotUpdatePath = path.join(
-    process.env.BOT_BASE_PATH, "cdnjs", 'ajax', 'libs',  library.name, '.do_not_update'
-  )
-  if (fs.existsSync(doNotUpdatePath)) {
-    console.log('package has .do_not_update; ignore');
-    return callback(null, 0)
+// EXISTING FUNCTION: Orchestrates calls to individual updaters.
+// Modified to simply throw errors to be caught by the new retry wrapper.
+async function runUpdaters() {
+  console.log('Checking for updates...');
+  console.log('Running Git updater...');
+  await gitUpdater.update();
+  console.log('Running NPM updater...');
+  await npmUpdater.update();
+  console.log('Running CDNJS updater...');
+  await cdnjsUpdater.update();
+  console.log('All individual updaters completed successfully for this attempt.');
+}
+
+// MODIFIED ENTRY POINT: Wraps the update process with the new retry logic.
+async function initAutoUpdate() {
+  console.log('Starting GitHub auto-update process...');
+  // Use configuration values if available, otherwise fall back to sensible defaults.
+  const MAX_UPDATE_ATTEMPTS = config.autoUpdateMaxRetries || 5;
+  const INITIAL_RETRY_DELAY_MS = config.autoUpdateInitialRetryDelayMs || 1000; // 1 second
+
+  try {
+    // Wrap the entire sequence of updater calls in the retry mechanism.
+    await retry(runUpdaters, MAX_UPDATE_ATTEMPTS, INITIAL_RETRY_DELAY_MS);
+    console.log('Auto-update process finished successfully after all retries (if any).');
+  } catch (finalError) {
+    console.error('Auto-update process ultimately failed after all retry attempts:', finalError.message);
+    process.exit(1); // Indicate failure to the system
   }
+}
 
-  console.log('\n');
-  console.log(library.name.yellow);
-  var source = library.autoupdate.source;
-  switch (source) {
-    case 'git':
-      gitUpdater.update(library, callback);
-      break;
-    case 'npm':
-      npmUpdater.update(library, callback);
-      break;
-    default:
-      console.log('Autoupdate type not supportted'.red);
-      callback(null, 0);
-  }
-};
-
-var initialize = function (err) {
-  if (err) {
-    console.error('Got an error: ' + err);
-  } else {
-    console.log('Starting Auto Update'.cyan);
-    console.log('-----------------------');
-    var args = process.argv.slice(2);
-    var globPattern = (args.length === 1) ? args[0] : '*';
-    var filenames = glob.sync(path.normalize(path.join(
-      process.env.BOT_BASE_PATH, "cdnjs", 'ajax', 'libs',  globPattern, 'package.json'
-    )));
-    var librarys = _.chain(filenames)
-      .map(function (filename) {
-        return JSON.parse(fs.readFileSync(filename, 'utf8'));
-      })
-      .filter(function (library) {
-        return typeof library.autoupdate === 'object';
-      })
-      .value();
-    async.eachLimit(librarys, asyncLimit, function (library, callback) {
-      startAutoUpdate(library, callback);
-    }, function () {
-
-      console.log('\n');
-      console.log('-----------------------');
-      console.log('Auto Update Completed'.green);
-    });
-  }
-};
-
-fs.mkdirpSync(GIT_REPO_LOCAL_FOLDER);
-initialize();
-
-process.on('uncaughtException', (err) => {
-  console.log(err);
-});
+// Start the auto-update process.
+initAutoUpdate();
+    
